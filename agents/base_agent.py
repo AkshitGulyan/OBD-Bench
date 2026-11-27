@@ -1,7 +1,25 @@
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from typing import Any
+
+from llm_client import DryRunLLMClient
+
+MAX_UPSTREAM_CHARS = 4000
+
+
+def _upstream_content(context: dict[str, Any]) -> dict[str, str]:
+    """Collect upstream agents' text outputs, whatever key the orchestrator used."""
+    upstream = context.get("previous_results") or context.get("prior_results") or {}
+    collected: dict[str, str] = {}
+    for agent_id, result in upstream.items():
+        if isinstance(result, dict):
+            text = result.get("content") or result.get("response") or json.dumps(result, default=str)
+        else:
+            text = str(result)
+        collected[agent_id] = str(text)[:MAX_UPSTREAM_CHARS]
+    return collected
 
 
 class BaseAgent(ABC):
@@ -16,15 +34,16 @@ class BaseAgent(ABC):
         raise NotImplementedError
 
     async def call_llm(self, task: str, context: dict[str, Any], user_message: str | None = None):
-        if self.llm_client is None:
-            return {
-                "agent_id": self.agent_id,
-                "task": task,
-                "response": user_message or task,
-            }
-
+        client = self.llm_client or DryRunLLMClient(model=self.model)
+        instruction = user_message or "Complete your part of the task."
+        upstream = _upstream_content(context)
+        parts = [instruction, f"Task:\n{task}"]
+        if upstream:
+            parts.append("Results from upstream agents:\n" + "\n\n".join(f"[{aid}]\n{text}" for aid, text in upstream.items()))
         messages = [
             {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": user_message or str({"task": task, "context": context})},
+            {"role": "user", "content": "\n\n".join(parts)},
         ]
-        return await self.llm_client.generate(messages=messages, model=self.model)
+        result = await client.generate(messages=messages, model=self.model)
+        result["agent_id"] = self.agent_id
+        return result

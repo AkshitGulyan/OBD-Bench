@@ -15,7 +15,9 @@ from agents.critic_agent import CriticAgent
 from agents.final_compiler import FinalCompiler
 from agents.research_agent import ResearchAgent
 from config import load_config
+from llm_client import build_llm_client
 from orchestrators.centralized import CentralizedOrchestrator
+from orchestrators.base_orchestrator import FailureInjector
 from orchestrators.obd import OBDOrchestrator
 from orchestrators.sequential import SequentialOrchestrator
 from workflow import Workflow
@@ -54,62 +56,39 @@ async def run_single_experiment(
     repetition: int,
     config: dict[str, Any],
     failure_probability: float = 0.0,
+    llm_client: Any | None = None,
 ) -> dict[str, Any]:
+    model = config["model"]["name"] or "gpt-4o-mini"
+    pricing = config.get("pricing", {})
     workflow = build_workflow(workflow_size=workflow_size, workflow_id=f"workflow_{workflow_size}")
     agent_ids = [chr(65 + idx) for idx in range(workflow_size)]
     agents = [
-        ResearchAgent(agent_id=agent_ids[0], model=config["model"]["name"]),
-        AnalysisAgent(agent_id=agent_ids[1] if workflow_size > 1 else agent_ids[0], model=config["model"]["name"]),
+        ResearchAgent(agent_id=agent_ids[0], model=model, llm_client=llm_client),
+        AnalysisAgent(agent_id=agent_ids[1] if workflow_size > 1 else agent_ids[0], model=model, llm_client=llm_client),
     ]
 
     for idx in range(2, workflow_size):
-        agents.append(CriticAgent(agent_id=agent_ids[idx], model=config["model"]["name"]))
+        agents.append(CriticAgent(agent_id=agent_ids[idx], model=model, llm_client=llm_client))
 
     if architecture == "centralized":
-        orchestrator = CentralizedOrchestrator(agents=agents, model=config["model"]["name"], task_id=task["task_id"])
+        orchestrator = CentralizedOrchestrator(agents=agents, model=model, task_id=task["task_id"], llm_client=llm_client, pricing=pricing)
     elif architecture == "sequential":
-        orchestrator = SequentialOrchestrator(agents=agents, model=config["model"]["name"], task_id=task["task_id"])
+        orchestrator = SequentialOrchestrator(agents=agents, model=model, task_id=task["task_id"], llm_client=llm_client, pricing=pricing)
     elif architecture == "obd":
-        final_compiler = FinalCompiler(agent_id="compiler", model=config["model"]["name"])
-        orchestrator = OBDOrchestrator(agents=agents, final_compiler=final_compiler, model=config["model"]["name"], task_id=task["task_id"])
+        final_compiler = FinalCompiler(agent_id="compiler", model=model, llm_client=llm_client)
+        orchestrator = OBDOrchestrator(agents=agents, final_compiler=final_compiler, model=model, task_id=task["task_id"], llm_client=llm_client, pricing=pricing)
     else:
         raise ValueError(f"Unsupported architecture: {architecture!r}")
 
+    seed_base = int(config.get("experiment", {}).get("seed", 42))
+    task_seed = sum(ord(ch) for ch in str(task.get("task_id", "")))
+    run_seed = seed_base + workflow_size * 1000 + repetition * 100 + int(failure_probability * 1000) + task_seed
+    orchestrator.failure_injector = FailureInjector(failure_probability, seed=run_seed)
+
     result = await orchestrator.run(task=task["input"], workflow=workflow)
     result["failure_probability"] = float(failure_probability)
-    result["failure_injected"] = False
-
-    if config.get("failure", {}).get("enabled", False) or failure_probability > 0:
-        seed_base = int(config.get("experiment", {}).get("seed", 42))
-        task_seed = ord(task["task_id"][0]) if task.get("task_id") else 0
-        failure_rng = random.Random(
-            seed_base + workflow_size * 1000 + repetition * 100 + int(failure_probability * 1000) + task_seed
-        )
-        if failure_rng.random() < float(failure_probability):
-            result["failure_injected"] = True
-            result["success"] = False
-            result["status"] = "failed"
-            result["failure"] = {
-                "triggered": True,
-                "probability": float(failure_probability),
-                "phase": "simulation",
-                "seed": seed_base,
-            }
-            result["output"] = result.get("output", {})
-            if isinstance(result["output"], dict):
-                result["output"]["failure_note"] = "Simulated agent failure injected at benchmark runtime."
-            else:
-                result["output"] = {"failure_note": "Simulated agent failure injected at benchmark runtime."}
-
-            recovery_latency = int(200 + (failure_probability * 4000))
-            recovery_tokens = int(100 + (failure_probability * 2500))
-            result["total_latency_ms"] = int(result.get("total_latency_ms", 0)) + recovery_latency
-            result["total_tokens"] = int(result.get("total_tokens", 0)) + recovery_tokens
-            result["input_tokens"] = int(result.get("input_tokens", 0)) + max(10, int(recovery_tokens * 0.6))
-            result["output_tokens"] = int(result.get("output_tokens", 0)) + max(5, int(recovery_tokens * 0.4))
-            result["total_llm_calls"] = int(result.get("total_llm_calls", 0)) + 1
-            result["total_orchestrator_calls"] = int(result.get("total_orchestrator_calls", 0)) + 1
-            result["estimated_cost"] = float(result.get("estimated_cost", 0.0)) + (recovery_tokens / 1_000_000) * 0.0
+    result["failure_seed"] = run_seed
+    result["failure_injected"] = result.get("failures_injected", 0) > 0
 
     result["run_id"] = uuid4().hex
     result["task_id"] = task["task_id"]
@@ -143,6 +122,7 @@ async def run_matrix(
     repetitions: int,
     task_file: Path | str = DEFAULT_TASKS_PATH,
     failure_probabilities: list[float] | None = None,
+    llm_client: Any | None = None,
 ) -> Path:
     tasks = load_tasks(task_file)
     timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -166,6 +146,7 @@ async def run_matrix(
                                 repetition,
                                 config,
                                 failure_probability=failure_probability,
+                                llm_client=llm_client,
                             )
                             result["failure_probability"] = float(failure_probability)
                             handle.write(json.dumps(result, sort_keys=True) + "\n")
@@ -183,6 +164,7 @@ def parse_args() -> argparse.Namespace:
         default="0,0.05,0.10,0.20,0.30",
         help="Comma- or whitespace-separated failure probabilities to test, e.g. 0,0.05,0.1,0.2,0.3",
     )
+    parser.add_argument("--dry-run", action="store_true", help="Use an offline fake LLM (no API calls, estimated tokens). For pipeline checks only.")
     return parser.parse_args()
 
 
@@ -191,12 +173,17 @@ async def main() -> None:
     config = load_config()
     workflow_sizes = [int(value.strip()) for value in args.sizes.split(",") if value.strip()]
     failure_probabilities = parse_failure_probabilities(args.failures)
+    llm_client = build_llm_client(config, dry_run=args.dry_run)
+    if not args.dry_run:
+        llm_client._get_client()  # fail fast if the API key/provider is missing
+    print(f"Mode: {'DRY RUN (no API calls)' if args.dry_run else 'LIVE'} | model: {config['model']['name']}")
     output_dir = await run_matrix(
         config=config,
         workflow_sizes=workflow_sizes,
         repetitions=args.repetitions,
         task_file=args.tasks,
         failure_probabilities=failure_probabilities,
+        llm_client=llm_client,
     )
     print(f"Experiment output written to: {output_dir}")
 
